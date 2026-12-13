@@ -178,8 +178,15 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
     ssum = warp_sum(ssum);
 #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] = p[i] / ssum;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // On Turing, assign one lane to save each result. Static indexing keeps
+    // the eight candidates in registers even as winners are removed.
+    float my_weight = 0.0f;
+    int my_index = 0;
+#else
     float chosen[16];
     int cidx[16];
+#endif
     float csum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         float bv = -1.0f;
@@ -197,11 +204,25 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
             const int oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
             if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
         }
+        csum += mv;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        if (lane == k) { my_weight = mv; my_index = mi; }
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (mi == i * 32 + lane) p[i] = -1.0f;
+#else
         chosen[k] = mv;
         cidx[k] = mi;
-        csum += mv;
         if ((mi & 31) == lane) p[mi >> 5] = -1.0f;
+#endif
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    if (lane < top_k) {
+        out_idx[lane] = my_index;
+        out_w[lane] = norm_topk ? my_weight / csum : my_weight;
+    }
+    if (lane == 0) *ctr = 0;
+#else
     if (lane == 0) {
         for (int k = 0; k < top_k; ++k) {
             out_idx[k] = cidx[k];
@@ -209,6 +230,7 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
         }
         *ctr = 0;
     }
+#endif
 }
 
 // rows_each rows of A then rows_each rows of B (both [rows_each, D] fp32) against the same x; out_a / out_b [rows_each].  grid (2 * rows_each + 7) / 8, 256 threads.

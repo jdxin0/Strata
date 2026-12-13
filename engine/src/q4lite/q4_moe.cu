@@ -375,7 +375,13 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 // ---------------------------------------------------------------------------------------------------------------------------------------------- per-pair gate/up and down
 // DN = false: gu[p][r] = W_gu(row r) . act[token], rows = 2I, K = D;  DN = true: ye[p][r] = W_dn(row r) . act[p], rows = D, K = I
 template <bool DN, bool Q8, int L = 0>
-__global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
+#ifdef Q4LITE_TURING_TILES
+// Limit register use to allow eight 128-thread blocks per SM on Turing.
+__global__ void __launch_bounds__(128, 8)
+#else
+__global__ void __launch_bounds__(128)
+#endif
+k_gemv(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, int top_k, int rows, int K, int I,
                                               const void* __restrict__ act, float* __restrict__ out, const uint8_t* const* __restrict__ slab_ptrs, const uint32_t* __restrict__ e8p) {
     __shared__ __align__(16) uint32_t s_tab[512];
     const int p = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;

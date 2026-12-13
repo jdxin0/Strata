@@ -144,7 +144,18 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
     const int w = threadIdx.x >> 5, c = threadIdx.x & 31, col = j0 + c;
     // red is double-buffered by token parity: the w==0 lane reads token t's partials while the other warps
     // may already be staging token t+1's into the other slot (one barrier per token, no reader/writer race)
-    __shared__ float red[2][2][4][NS], dlt[CH][NS], As[CH][CH], Ps[CH][CH], ex[CH][2];
+    // A uses the strict lower triangle and P includes its diagonal. Pack P
+    // transposed into the upper half on Turing so two CTAs fit in 64 KiB.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    __shared__ float tiles[CH][CH + 1];
+    auto a_at = [&](int t, int k) -> float& { return tiles[t][k]; };
+    auto p_at = [&](int t, int k) -> float& { return tiles[k][t + 1]; };
+#else
+    __shared__ float As[CH][CH], Ps[CH][CH];
+    auto a_at = [&](int t, int k) -> float& { return As[t][k]; };
+    auto p_at = [&](int t, int k) -> float& { return Ps[t][k]; };
+#endif
+    __shared__ float red[2][2][4][NS], dlt[CH][NS], ex[CH][2];
     float W[NS];
 #pragma unroll
     for (int r = 0; r < NS; ++r)
@@ -157,8 +168,14 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
         const float* Pp = P + ((size_t) ch * HV + hh) * CH * CH;
         // stage the two 64x64 tiles and the per-token decay factors (exp(c_t), exp(sigma - c_t))
         for (int i = threadIdx.x; i < CH * CH; i += blockDim.x) {
-            As[i / CH][i % CH] = Ap[i];
-            Ps[i / CH][i % CH] = Pp[i];
+            const int t = i / CH, k = i % CH;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+            if (k < t) a_at(t, k) = Ap[i];
+            if (k <= t) p_at(t, k) = Pp[i];
+#else
+            As[t][k] = Ap[i];
+            Ps[t][k] = Pp[i];
+#endif
         }
         if (threadIdx.x < CH) {
             const float gc = gcum[(base + threadIdx.x) * HV + hh];
@@ -192,16 +209,16 @@ __global__ void __launch_bounds__(128) gdn_chunk_fwd_kernel(float* __restrict__ 
                 float d = b * (v_t - ex[t][0] * u_t), d1 = 0.0f;
 #pragma unroll 1
                 for (int s = 0; s < t; s += 2) {
-                    d = fmaf(-As[t][s], dlt[s][c], d);
-                    if (s + 1 < t) d1 = fmaf(-As[t][s + 1], dlt[s + 1][c], d1);
+                    d = fmaf(-a_at(t, s), dlt[s][c], d);
+                    if (s + 1 < t) d1 = fmaf(-a_at(t, s + 1), dlt[s + 1][c], d1);
                 }
                 d += d1;
                 dlt[t][c] = d;
-                float o = ex[t][0] * qW_t + Ps[t][t] * d, o1 = 0.0f;
+                float o = ex[t][0] * qW_t + p_at(t, t) * d, o1 = 0.0f;
 #pragma unroll 1
                 for (int s = 0; s < t; s += 2) {
-                    o = fmaf(Ps[t][s], dlt[s][c], o);
-                    if (s + 1 < t) o1 = fmaf(Ps[t][s + 1], dlt[s + 1][c], o1);
+                    o = fmaf(p_at(t, s), dlt[s][c], o);
+                    if (s + 1 < t) o1 = fmaf(p_at(t, s + 1), dlt[s + 1][c], o1);
                 }
                 oc[((base + t) * HV + hh) * S + col] = (o + o1) * rsqrt_S;
             }

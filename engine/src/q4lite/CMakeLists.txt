@@ -139,6 +139,10 @@ else()
   find_package(CUDAToolkit REQUIRED)
   set(_q4_rt CUDA::cudart)
 endif()
+# Dedicated sm_75 kernels for expert tiles, hyperconnection decode and mapped expert exchanges.
+if(NOT Q4LITE_HIP AND Q4LITE_CUDA_ARCH STREQUAL "75")
+  set_property(SOURCE q4_moe.cu q4_hc.cu q4_elastic.cu APPEND PROPERTY COMPILE_DEFINITIONS Q4LITE_TURING_TILES=1)
+endif()
 add_library(q4lite_gpu STATIC
   # Ling's generic kernels (S_K GEMV / GEMM, FWHT, Q8_1, routed experts, grouped experts), compiled unchanged
   ${_ling}/ling32_kernels.cu ${_ling}/ling32_layers.cu ${_ling}/ling32_moe_tc.cu ${_ling}/ling32_mla_exp.cu ${_ling}/ling32_mla_exp_hip.cu ${_ling}/ling32_vision_gpu.cu

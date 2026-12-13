@@ -121,6 +121,16 @@ __global__ void __launch_bounds__(128) k_s8_dp4a_rb4(const int8_t* __restrict__ 
     }
 }
 
+__device__ __forceinline__ float s8_file_scale(uint8_t u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // v + v/255 gives rounded u/255 for every byte when fused.
+    const float v = __uint_as_float(0x47000000u | static_cast<unsigned>(u)) - 32768.0f;
+    return fmaf(v, 1.0f / 255.0f, v);
+#else
+    return static_cast<float>(u) / 255.0f;
+#endif
+}
+
 template <int WPR, int UNR, int NT>
 __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
     constexpr int RPB = 4 / WPR;                       // rows per block (4 warps per block)
@@ -206,7 +216,7 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
                 if (FILE) {   // the file form: superblocks of 262 bytes, row = nsb of them
                     const uint8_t* sbp = static_cast<const uint8_t*>(qv) + (static_cast<size_t>(rr) * nsb + sb) * 262;
                     const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
-                    eff[r] = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+                    eff[r] = Dh * s8_file_scale(sbp[2 + g]);
                     const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
                     const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
                     if (a & 2) {
@@ -294,7 +304,7 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
         for (int sb = part; sb < nsb; sb += WPR) {
             const uint8_t* sbp = wr + static_cast<size_t>(sb) * 262;
             const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
-            const float eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+            const float eff = Dh * s8_file_scale(sbp[2 + g]);
             const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
             const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
             uint32_t ww[2];

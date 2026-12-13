@@ -68,6 +68,24 @@ struct Sk {
 template <int CODE>
 __device__ __forceinline__ void load_w8(const uint8_t* pl, int idx0, uint32_t w[2]) {
     if (CODE == 8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        // S8 superblocks are 262 bytes. Use the widest aligned loads that stay
+        // inside these eight bytes, including at the end of the final row.
+        const uint8_t* p = pl + idx0;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        if ((addr & 3) == 0) {
+            const uint32_t* words = reinterpret_cast<const uint32_t*>(p);
+            w[0] = words[0];
+            w[1] = words[1];
+            return;
+        }
+        if ((addr & 1) == 0) {
+            const uint32_t mid = *reinterpret_cast<const uint32_t*>(p + 2);
+            w[0] = *reinterpret_cast<const uint16_t*>(p) | (mid << 16);
+            w[1] = (mid >> 16) | (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(p + 6)) << 16);
+            return;
+        }
+#endif
         uint32_t a = pl[idx0] | (pl[idx0 + 1] << 8) | (pl[idx0 + 2] << 16) | (static_cast<uint32_t>(pl[idx0 + 3]) << 24);
         uint32_t b = pl[idx0 + 4] | (pl[idx0 + 5] << 8) | (pl[idx0 + 6] << 16) | (static_cast<uint32_t>(pl[idx0 + 7]) << 24);
         w[0] = a;

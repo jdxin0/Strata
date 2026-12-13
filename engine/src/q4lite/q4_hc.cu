@@ -423,6 +423,47 @@ __global__ void __launch_bounds__(128) k_s8_split2f(const uint8_t* __restrict__ 
     if (threadIdx.x == 0) (isb ? out_b : out_a)[row] = ((part[0] + part[1]) + part[2]) + part[3];
 }
 
+#ifdef Q4LITE_TURING_TILES
+// Eight warps share one transformed vector. Each warp reduces the four
+// residual branches for one dimension in their original order.
+__global__ void __launch_bounds__(256) k_hc_up_mix_warp(const float* __restrict__ t, const uint8_t* __restrict__ wu,
+                                                       const float* __restrict__ hn, int D, float* __restrict__ x) {
+    __shared__ __align__(16) float transformed[256];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp < 2) {
+        float v[4];
+        const int i = warp * 128 + lane * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = siluf_(t[i + j] * 0.25f);
+        dk::fwht128_warp(v, lane);
+        *reinterpret_cast<float4*>(transformed + i) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+    __syncthreads();
+    const int d = blockIdx.x * 8 + warp;
+    const float4* src = reinterpret_cast<const float4*>(transformed) + lane * 2;
+    const float4 lo = src[0], hi = src[1];
+    const float v[] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    float sum = 0;
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int r = c * D + d;
+        uint32_t w[2];
+        float scale;
+        ld_s8f(wu + static_cast<size_t>(r) * 262, lane >> 3, lane * 8, w, scale);
+        float dot = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            dot = fmaf(static_cast<float>(static_cast<int8_t>(w[j >> 2] >> (8 * (j & 3)))), v[j], dot);
+        dot *= scale;
+#pragma unroll
+        for (int off = 16; off; off /= 2) dot += __shfl_xor_sync(0xffffffff, dot, off);
+        if (lane == 0) sum += __fmul_rn(sigmoidf_(dot), hn[r]);
+    }
+    if (lane == 0) x[d] = sum * 0.25f;
+}
+
+#endif
+
 __global__ void __launch_bounds__(256) k_hc_up_mix_f(const float* __restrict__ t, const uint8_t* __restrict__ wu, const float* __restrict__ hn, int hc, int D, float inv_hc, float* __restrict__ x) {
     __shared__ float trot[256];
     __shared__ float part[8];
@@ -932,6 +973,12 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
     k_hc_norm_rot<<<dim3(hc, 1), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     const int K = hc * D;
     k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
+#ifdef Q4LITE_TURING_TILES
+    if (hc == 4 && rank == 256 && D % 8 == 0) {
+        k_hc_up_mix_warp<<<D / 8, 256, 0, s>>>(t, w_up, hn, D, x);
+        return;
+    }
+#endif
     k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
 }
 bool hc_fused_ok_halo(int hc, int D, int rank, int K, int N) { return hc == 4 && D == 2048 && rank == 256 && K == hc * D && N >= 1 && N <= 64; }

@@ -59,7 +59,12 @@ constexpr int kFRB = Q4_FRB;   // rows per warp in the fused kernel
 constexpr int kRB = Q4_RB;   // rows per warp in the per-pair kernels
 constexpr int kSbUnroll = Q4_SB_UNROLL;
 constexpr int kGRB = 2;      // rows per warp in the grouped kernels
-constexpr int kGNT = 16;     // pairs per tile in the grouped kernels
+// Below the tensor-core threshold, most experts receive only a handful of pairs.
+#ifdef Q4LITE_TURING_TILES
+constexpr int kGNT = 4;
+#else
+constexpr int kGNT = 16;
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- small helpers
 __device__ __forceinline__ int q4_dp4a(int a, int b, int c) {
@@ -85,13 +90,28 @@ __device__ __forceinline__ uint32_t swar_sub4(uint32_t x, uint32_t y) {   // per
     return ((x | 0x80808080u) - (y & 0x7F7F7F7Fu)) ^ ((x ^ ~y) & 0x80808080u);
 }
 
-// u / 255.0f correctly rounded without the slow division (reciprocal, then one fma residual step): checked against the true division for all 256 values by q4_moe_test
+// Correctly rounded u / 255.0f for a byte scale. q4_moe_test checks all 256 inputs.
 __device__ __forceinline__ float div255(uint32_t u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // At 2^15 a mantissa unit is 1/256. For every byte u, rounding
+    // v + v/255 in one FMA gives the correctly rounded u/255.
+    const float v = __uint_as_float(0x47000000u | u) - 32768.0f;
+    return fmaf(v, 1.0f / 255.0f, v);
+#else
     const float uf = __uint_as_float(u | 0x4B000000u) - 8388608.0f;
     const float rcp = 1.0f / 255.0f;
     const float q = uf * rcp;
     const float r = fmaf(-q, 255.0f, uf);
     return fmaf(r, rcp, q);
+#endif
+}
+
+__device__ __forceinline__ float tc_byte_scale(uint8_t u) {
+#ifdef Q4LITE_TURING_TILES
+    return div255(u);
+#else
+    return static_cast<float>(u) / 255.0f;
+#endif
 }
 
 template <class F>
@@ -232,6 +252,30 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         const uint64_t win = (lo >> (8 * o)) | ((hi << (63 - 8 * o)) << 1);
         w0 = static_cast<uint32_t>(win);
         w1 = static_cast<uint32_t>(win >> 32);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    } else if constexpr (C == 4 || C == 5 || C == 6) {
+        const uint8_t* data = blk + 6;
+        auto nibbles = [](unsigned two_bytes) {
+            const unsigned duplicated = __byte_perm(two_bytes, 0u, 0x1100);
+            return (duplicated & 0x000f000fu) | ((duplicated >> 4) & 0x0f000f00u);
+        };
+        w0 = nibbles(ld16(data + 4 * lane));
+        w1 = nibbles(ld16(data + 4 * lane + 2));
+        if constexpr (C == 5) {
+            const unsigned high = data[128 + lane];
+            auto spread = [](unsigned h) { return ((h * 0x00204081u) & 0x01010101u) << 4; };
+            w0 |= spread(high & 15u);
+            w1 |= spread(high >> 4);
+        } else if constexpr (C == 6) {
+            const unsigned high = ld16(data + 128 + lane * 2);
+            auto spread = [](unsigned h) {
+                const unsigned halves = (h | (h << 12)) & 0x000f000fu;
+                return ((halves | (halves << 6)) & 0x03030303u) << 4;
+            };
+            w0 |= spread(high & 255u);
+            w1 |= spread(high >> 8);
+        }
+#endif
     } else {
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
@@ -245,6 +289,14 @@ __device__ __forceinline__ uint32_t qprep(uint32_t w) { return code_signed(C) ? 
 // weight j (0..3) of a word (after qprep) as the float q of the CPU reference, without the slow int -> float conversion: 2^23 + byte as float bits, minus 2^23 (+ 128 / - half), all exact
 template <int C>
 __device__ __forceinline__ float qval(uint32_t wp, int j) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    if constexpr (C == 4 || C == 5 || C == 6) {
+        // At 2^16, bit 7 of the mantissa represents one. The bias and
+        // the half-integer quantization center fit in a single FP32 subtraction.
+        const unsigned byte = (wp >> (8 * j)) & 255u;
+        return __uint_as_float(0x47800000u | (byte << 7)) - (65536.0f + sk_half(C));
+    }
+#endif
     const float f = __uint_as_float(((wp >> (8 * j)) & 0xFFu) | 0x4B000000u);
     if constexpr (code_signed(C)) return f - 8388736.0f;
     else return (f - 8388608.0f) - sk_half(C);
@@ -529,7 +581,7 @@ __global__ void __launch_bounds__(1024) k_route(const int* __restrict__ idx, int
 }
 
 // grid (row blocks, max_tiles), block 128 = 4 warps x kGRB rows.  DN = false: gu[pp][r] = W_gu(r) . x[pp / top_k]; DN = true: ye[pp][r] = W_dn(r) . act[pp]
-template <bool DN, bool Q8 = false, int L = 0>
+template <bool DN, bool Q8 = false, int L = 0, bool LoopRows = false>
 __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                  const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                  const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const void* __restrict__ act,
@@ -556,24 +608,30 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
     }
     const int code = DN ? d.dn_code : d.gu_code;
     const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
-    const int row0 = (blockIdx.x * 4 + warp) * kGRB;
     dispatch_code(code, [&](auto cc) {
         constexpr int C = decltype(cc)::value;
         fill_tab<C, L>(s_tab, e8p, threadIdx.x, blockDim.x);
         const int nsb = K >> 8;
-        const uint8_t* rp[kGRB];
+        // Reuse this routed tile across several row blocks. Empty expert
+        // tiles also retire with a smaller grid on short text prefills.
+        int row0 = (blockIdx.x * 4 + warp) * kGRB;
+        do {
+            const uint8_t* rp[kGRB];
 #pragma unroll
-        for (int r = 0; r < kGRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
-        float acc[kGRB][kGNT];
-        row_dot<C, Q8, kGRB, kGNT, L>(rp, nsb, ap, cnt, lane, s_tab, acc);
-        if (lane == 0) {
+            for (int r = 0; r < kGRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
+            float acc[kGRB][kGNT];
+            row_dot<C, Q8, kGRB, kGNT, L>(rp, nsb, ap, cnt, lane, s_tab, acc);
+            if (lane == 0) {
 #pragma unroll
-            for (int r = 0; r < kGRB; ++r)
-                if (row0 + r < rows)
+                for (int r = 0; r < kGRB; ++r)
+                    if (row0 + r < rows)
 #pragma unroll
-                    for (int t = 0; t < kGNT; ++t)
-                        if (t < cnt) out[static_cast<size_t>(pp[t]) * rows + row0 + r] = acc[r][t];
-        }
+                        for (int t = 0; t < kGNT; ++t)
+                            if (t < cnt) out[static_cast<size_t>(pp[t]) * rows + row0 + r] = acc[r][t];
+            }
+            if constexpr (!LoopRows) break;
+            row0 += gridDim.x * 4 * kGRB;
+        } while (row0 < rows);
     });
 }
 
@@ -837,6 +895,11 @@ __global__ void __launch_bounds__(256) k_grouped_rdna2_t32(const uint8_t* __rest
 constexpr int kTcM = 64, kTcLd = 72, kTcCl = kTcM + 4;
 
 #if !defined(STRATA_USE_HIP)
+#ifdef Q4LITE_TURING_TILES
+constexpr int kTcStages = 1;
+#else
+constexpr int kTcStages = 2;
+#endif
 template <int C>
 struct TcStage {   // the staged superblock of 64 rows (4-byte cp.async words covering a span of sb_bytes(C) at any byte offset), padded to 128 B
     static constexpr int kB = sb_bytes(C);
@@ -860,13 +923,20 @@ __device__ __forceinline__ const uint8_t* tc_stage_row(const uint8_t* stage, con
 }
 #endif   // !STRATA_USE_HIP
 constexpr int tc_nterms(int mode) { return (mode & 4) ? 1 : (mode & 1) ? 3 : 2; }
+constexpr bool tc_direct_weights(int code, int mode) {
+#ifdef Q4LITE_TURING_TILES
+    return (code == 4 || code == 5 || code == 6 || code == 8) && mode == 0;
+#else
+    return false;
+#endif
+}
 template <int C>
-constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
+constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx, bool dense = false) {
 #if defined(STRATA_USE_HIP)
     // HIP: no staging buffers (plain loads from global memory); the epilogue tile Cb aliases the start of the area and is at most TN * kTcCl * 4 = 17.4 KiB
     return kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
 #else
-    return 2 * TcStage<C>::kBytes + kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
+    return (dense && C == 8 && tc_direct_weights(C, mode) ? 0 : kTcStages * TcStage<C>::kBytes + kTcM * kTcLd * 2) + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
 #endif
 }
 
@@ -899,7 +969,7 @@ __global__ void __launch_bounds__(256) k_split_act(const float* __restrict__ x, 
 // HIP (wave32 WMMA, gfx11 / gfx12): the same tile, group arithmetic and epilogue as the CUDA body below; no cp.async / ldmatrix / mma.sync: the 64-row weight tile is decoded straight from global memory
 // (each lane decodes 4 chunks of 8 weights of one row), the group step is 16x16x16 f16 WMMA with A = the weight tile (rows), B = the activation tile (tokens) from LDS, fp32 accumulators.  The accumulator
 // element i of a lane is (row wmma_row_of(i, lane), token lane & 15), so the per-row group scale is read per element.
-template <int C, bool DN, int MODE, int TN, int L = 0>
+template <int C, bool DN, int MODE, int TN, int L = 0, bool DirectWeights = false>
 __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const __half* __restrict__ xh,
                                         const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p) {
     constexpr int NQ = TN / 16, SBB = sb_bytes(C);
@@ -1028,14 +1098,14 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
     }
 }
 #else
-template <int C, bool DN, int MODE, int TN, int L = 0>
+template <int C, bool DN, int MODE, int TN, int L = 0, bool DirectWeights = false>
 __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const __half* __restrict__ xh,
                                         const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p) {
     constexpr int SB = TcStage<C>::kBytes, NQ = TN / 16;
     auto pair_of = [&](int tk) { return pairs ? pairs[tk] : tok0 + tk; };
-    uint8_t* stg[2] = {smem, smem + SB};
-    __half* Ws = reinterpret_cast<__half*>(smem + 2 * SB);
-    __half* Xh = Ws + kTcM * kTcLd;
+    constexpr bool direct = DirectWeights && tc_direct_weights(C, MODE);
+    __half* Ws = direct ? nullptr : reinterpret_cast<__half*>(smem + kTcStages * SB);
+    __half* Xh = direct ? reinterpret_cast<__half*>(smem) : Ws + kTcM * kTcLd;
     __half* Xl = Xh + TN * kTcLd;
     __half* Xm = Xl + ((MODE & 4) ? 0 : TN * kTcLd);
     uint32_t* s_tab = reinterpret_cast<uint32_t*>(Xm + ((MODE & 1) ? TN * kTcLd : 0));
@@ -1089,36 +1159,44 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
         }
         if (tid < TN) Sx[tid] = rs;
     };
-    tc_stage_issue<C>(stg[0], wbase, row0, rows, nsb, sb0, tid);
-    dk::cp_async_commit();
+    if constexpr (kTcStages == 2) {
+        tc_stage_issue<C>(smem, wbase, row0, rows, nsb, sb0, tid);
+        dk::cp_async_commit();
+    }
     fetch_x(sb0 * 4);
     store_x();
     for (int sb = sb0; sb < sb1; ++sb) {
-        if (sb + 1 < sb1) {
-            tc_stage_issue<C>(stg[(sb - sb0 + 1) & 1], wbase, row0, rows, nsb, sb + 1, tid);
+        if constexpr (kTcStages == 1) {
+            // The final group barrier releases the old superblock before this overwrite.
+            if constexpr (!direct) tc_stage_issue<C>(smem, wbase, row0, rows, nsb, sb, tid);
+        } else if (sb + 1 < sb1) {
+            tc_stage_issue<C>(smem + ((sb - sb0 + 1) & 1) * SB, wbase, row0, rows, nsb, sb + 1, tid);
             dk::cp_async_commit();
             dk::cp_async_wait<1>();
         } else {
             dk::cp_async_wait<0>();
         }
         __syncthreads();   // the staged superblock (and the first activation tile) is visible
-        const uint8_t* cur = stg[(sb - sb0) & 1];
-        const uint8_t* blk = tc_stage_row<C>(cur, wbase, grow, wr, nsb, sb);
-        const uint8_t* blkA = tc_stage_row<C>(cur, wbase, row0 + rA < rows ? row0 + rA : row0, rA, nsb, sb);
-        const uint8_t* blkB = tc_stage_row<C>(cur, wbase, row0 + rB < rows ? row0 + rB : row0, rB, nsb, sb);
+        const uint8_t* cur = smem + ((sb - sb0) % kTcStages) * SB;
+        const uint8_t* blk = direct ? nullptr : tc_stage_row<C>(cur, wbase, grow, wr, nsb, sb);
+        const int rowA = okA ? row0 + rA : row0, rowB = okB ? row0 + rB : row0;
+        const uint8_t* blkA = direct ? wbase + (static_cast<size_t>(rowA) * nsb + sb) * TcStage<C>::kB : tc_stage_row<C>(cur, wbase, rowA, rA, nsb, sb);
+        const uint8_t* blkB = direct ? wbase + (static_cast<size_t>(rowB) * nsb + sb) * TcStage<C>::kB : tc_stage_row<C>(cur, wbase, rowB, rB, nsb, sb);
         const float DhA = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blkA)))), DhB = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blkB))));
         constexpr float kHalfScale = code_signed(C) ? 1.0f : 0.5f;
 #pragma unroll 1
         for (int g = 0; g < 4; ++g) {
             const int gi = sb * 4 + g;
             if (gi + 1 < sb1 * 4) fetch_x(gi + 1);
-            uint4* wd = reinterpret_cast<uint4*>(Ws + wr * kTcLd + half_);
+            if constexpr (!direct) {
+                uint4* wd = reinterpret_cast<uint4*>(Ws + wr * kTcLd + half_);
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                uint32_t w0, w1;
-                unpack8<C, L>(blk, g * 8 + (tid & 1) * 4 + c, s_tab, w0, w1);
-                const uint32_t w[2] = {w0, w1};
-                wd[c] = dk::decode8_int<code_signed(C) ? 8 : C>(w);
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t w0, w1;
+                    unpack8<C, L>(blk, g * 8 + (tid & 1) * 4 + c, s_tab, w0, w1);
+                    const uint32_t w[2] = {w0, w1};
+                    wd[c] = dk::decode8_int<code_signed(C) ? 8 : C>(w);
+                }
             }
             __syncthreads();   // the weight tile of the group is complete
             float cg[TN / 8][4];
@@ -1130,7 +1208,43 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
 #pragma unroll
             for (int k16 = 0; k16 < 4; ++k16) {
                 uint32_t a[4];
-                dk::ldsm_x4(a, Ws + (warp * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kTcLd + k16 * 16 + (lane >> 4) * 8);
+                if constexpr (direct) {
+                    const int index = g * 64 + k16 * 16 + tq * 2;
+                    auto pair = [](const uint8_t* block, int i) {
+                        const uint8_t* payload = block + 6;
+                        unsigned packed;
+                        if constexpr (C == 8) {
+                            packed = ld16(payload + i) ^ 0x8080u;
+                        } else {
+                            const unsigned low = payload[i / 2];
+                            packed = (low & 15u) | ((low >> 4) << 8);
+                            if constexpr (C == 5) {
+                                const unsigned high = payload[128 + i / 8] >> (i % 8);
+                                packed |= ((high & 1u) << 4) | ((high & 2u) << 11);
+                            } else if constexpr (C == 6) {
+                                const unsigned high = payload[128 + i / 4] >> (2 * (i % 4));
+                                packed |= ((high & 3u) << 4) | ((high & 12u) << 10);
+                            }
+                        }
+                        // A half with bits 0x6400 | b is exactly 1024 + b.
+                        const uint32_t bits = __byte_perm(packed, 0x64646464u, 0x5140);
+                        const __half2 biased = *reinterpret_cast<const __half2*>(&bits);
+                        __half2 result;
+                        if constexpr (C == 8) result = __hsub2(biased, __float2half2_rn(1152.0f));
+                        else {
+                            // The staged kernel uses 2*q - (2^C - 1) with half-scaled output.
+                            const __half2 q = __hsub2(biased, __float2half2_rn(1024.0f));
+                            result = __hfma2(q, __float2half2_rn(2.0f), __float2half2_rn(1 - (1 << C)));
+                        }
+                        return *reinterpret_cast<const uint32_t*>(&result);
+                    };
+                    a[0] = pair(blkA, index);
+                    a[1] = pair(blkB, index);
+                    a[2] = pair(blkA, index + 8);
+                    a[3] = pair(blkB, index + 8);
+                } else {
+                    dk::ldsm_x4(a, Ws + (warp * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kTcLd + k16 * 16 + (lane >> 4) * 8);
+                }
 #pragma unroll
                 for (int q = 0; q < NQ; ++q) {
                     if (q * 16 < nt) {   // block-uniform: 16-token groups beyond the tile's tokens are skipped
@@ -1153,7 +1267,8 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
                 }
             }
 #endif
-            const float effA = okA ? DhA * (static_cast<float>(blkA[2 + g]) / 255.0f) * kHalfScale : 0.0f, effB = okB ? DhB * (static_cast<float>(blkB[2 + g]) / 255.0f) * kHalfScale : 0.0f;
+            const float effA = okA ? DhA * tc_byte_scale(blkA[2 + g]) * kHalfScale : 0.0f;
+            const float effB = okB ? DhB * tc_byte_scale(blkB[2 + g]) * kHalfScale : 0.0f;
 #pragma unroll
             for (int jj = 0; jj < TN / 8; ++jj) {
                 const float c0 = Sx[jj * 8 + 2 * tq], c1 = Sx[jj * 8 + 2 * tq + 1];
@@ -1183,11 +1298,12 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
 #endif   // STRATA_USE_HIP: tc_body
 
 // the expert kernel: one tile of one expert per blockIdx.y; only the tiles whose expert has code C work
-template <int C, bool DN, int MODE, int TN, int L = 0>
+enum class TcSlabs { All, Device, Host };
+template <int C, bool DN, int MODE, int TN, int L = 0, TcSlabs Slabs = TcSlabs::All>
 __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
                                             const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
                                             const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
-                                            const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+                                            const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p, size_t device_slab_bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     return;   // no tensor cores below Volta: the host never launches this there
 #else
@@ -1200,6 +1316,28 @@ __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, co
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
     if (!slab) return;
     const int first = exp_start[e] + j * TN, nt = min(TN, exp_cnt[e] - j * TN);
+    // The slab table follows expert promotions and evictions. Host mappings
+    // lie outside the device arena, even when their expert id was formerly hot.
+    if constexpr (tc_direct_weights(C, MODE)) {
+        if (reinterpret_cast<uintptr_t>(slab) - reinterpret_cast<uintptr_t>(sec4) < device_slab_bytes) {
+            if constexpr (Slabs == TcSlabs::Host) return;
+            if constexpr (Slabs == TcSlabs::Device && TN == 64) {
+                // Routing still describes 64-token tiles. For a short tail,
+                // only compute the MMA fragments that can reach the output.
+                if (nt <= 16) {
+                    tc_body<C, DN, MODE, 16, L, true>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, xh, xl, xm, xs, out, rows, e8p);
+                    return;
+                }
+                if (nt <= 32) {
+                    tc_body<C, DN, MODE, 32, L, true>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, xh, xl, xm, xs, out, rows, e8p);
+                    return;
+                }
+            }
+            tc_body<C, DN, MODE, TN, L, true>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, xh, xl, xm, xs, out, rows, e8p);
+            return;
+        }
+    }
+    if constexpr (Slabs == TcSlabs::Device) return;
     tc_body<C, DN, MODE, TN, L>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, xh, xl, xm, xs, out, rows, e8p);
 #endif
 }
@@ -1215,7 +1353,7 @@ __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W,
     extern __shared__ __align__(128) uint8_t smem[];
     const int nsb = K >> 8, per = nsb / gridDim.z;
     const int tok0 = blockIdx.y * TN;
-    tc_body<C, true, MODE, TN, L>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, xh, xl, xm, xs, out + blockIdx.z * zstride, out_stride, e8p);
+    tc_body<C, true, MODE, TN, L, C == 8>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, xh, xl, xm, xs, out + blockIdx.z * zstride, out_stride, e8p);
 #endif
 }
 #include "q4_moe_i8_dev.inc"   // the int8 tensor-core tile (STRATA_Q4_PF_I8)
@@ -1491,6 +1629,12 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
         }
     }
 #endif
+#ifdef Q4LITE_TURING_TILES
+    if (D == 2048 && I == 512 && w.n_exp == 256 && top_k == 8 && P <= 512) {
+        (lut_mode() != 0 ? k_grouped<false, false, 1, true> : k_grouped<false, false, 0, true>)<<<dim3(16, max_tiles), 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
+        return;
+    }
+#endif
     (lut_mode() != 0 ? k_grouped<false, false, 1> : k_grouped<false, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
 }
 
@@ -1505,6 +1649,12 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
             (lut_mode() != 0 ? k_halo_bucketed_moe_vdot4<true, false, 1> : k_halo_bucketed_moe_vdot4<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, kGNT, top_k, D, I, I, q8, ye, e8p_dev());
             return;
         }
+    }
+#endif
+#ifdef Q4LITE_TURING_TILES
+    if (D == 2048 && I == 512 && w.n_exp == 256 && top_k == 8 && P <= 512) {
+        (lut_mode() != 0 ? k_grouped<true, false, 1, true> : k_grouped<true, false, 0, true>)<<<dim3(16, max_tiles), 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
+        return;
     }
 #endif
     (lut_mode() != 0 ? k_grouped<true, false, 1> : k_grouped<true, false, 0>)<<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
@@ -1538,16 +1688,16 @@ struct TcArgs {
     cudaStream_t s;
 };
 
-template <bool DN, int MODE, int TN, int C>
-void tc_run(const TcArgs& a) {
+template <bool DN, int MODE, int TN, int C, TcSlabs Slabs = TcSlabs::All>
+void tc_launch(const TcArgs& a) {
 #if defined(STRATA_USE_HIP)
     const size_t smem = tc_smem_bytes<C>(MODE, TN, 0);
 #else
-    const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem());
+    const size_t smem = Slabs == TcSlabs::Device ? tc_smem_bytes<8>(MODE, TN, 0, true) : tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem());
 #endif
-    auto kern = k_tc<C, DN, MODE, TN, 0>;
+    auto kern = k_tc<C, DN, MODE, TN, 0, Slabs>;
     if constexpr (C == 1 || C == 7) {   // the run-time table mode (lut_mode) only for the codes with a table
-        if (lut_mode() != 0) kern = k_tc<C, DN, MODE, TN, 1>;
+        if (lut_mode() != 0) kern = k_tc<C, DN, MODE, TN, 1, Slabs>;
     }
 #if !defined(STRATA_USE_HIP)
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
@@ -1555,7 +1705,7 @@ void tc_run(const TcArgs& a) {
     const GroupWork& w = *a.w;
     const int max_tiles = std::min(w.max_tiles, a.P / TN + w.n_exp + 1);
     const dim3 grid((a.rows + kTcM - 1) / kTcM, max_tiles);
-    kern<<<grid, 128, smem, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, a.top_k, a.rows, a.K, a.I, w.xh, w.xl, w.xm, w.xs, a.out, e8p_dev());
+    kern<<<grid, 128, smem, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, a.top_k, a.rows, a.K, a.I, w.xh, w.xl, w.xm, w.xs, a.out, e8p_dev(), w.device_slab_bytes);
     {
         static bool said = false;
         const cudaError_t le = cudaGetLastError();
@@ -1564,6 +1714,19 @@ void tc_run(const TcArgs& a) {
             std::fprintf(stderr, "q4lite: tensor-core expert kernel (code %d, TN %d) did not launch: %s (dynamic smem %zu, grid %u x %u)\n", C, TN, cudaGetErrorString(le), smem, grid.x, grid.y);
         }
     }
+}
+template <bool DN, int MODE, int TN, int C>
+void tc_run(const TcArgs& a) {
+    if constexpr (TN == 64 && tc_direct_weights(C, MODE)) {
+        if (a.w->device_slab_bytes && a.w->n_exp == 256 && a.top_k == 8 && (DN ? a.rows : a.K) == 2048) {
+            // Device tiles need only activation storage. Host tiles still stage
+            // coalesced weight reads and need the full shared-memory allocation.
+            tc_launch<DN, MODE, TN, C, TcSlabs::Device>(a);
+            tc_launch<DN, MODE, TN, C, TcSlabs::Host>(a);
+            return;
+        }
+    }
+    tc_launch<DN, MODE, TN, C>(a);
 }
 template <bool DN, int MODE, int TN>
 void tc_codes(const TcArgs& a) {
@@ -1894,7 +2057,7 @@ std::map<cudaStream_t, DenseWs>& dense_map() {
 
 template <int C, int MODE, int TN>
 void dense_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
-    const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem());
+    const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem(), true);
     auto kern = k_tc_dense<C, MODE, TN, 0>;
     if constexpr (C == 1 || C == 7) {
         if (lut_mode() != 0) kern = k_tc_dense<C, MODE, TN, 1>;

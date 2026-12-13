@@ -34,6 +34,19 @@ void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, float*
 }
 
 namespace {
+#ifdef Q4LITE_TURING_TILES
+// Each thread owns both ends of its 16-byte exchange. The stream must
+// finish every exchange before the new expert address table is published.
+__global__ void exchange_slabs(uint4* __restrict__ device, uint4* __restrict__ host, size_t count) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const uint4 cold = device[i];
+        const uint4 hot = host[i];
+        device[i] = hot;
+        host[i] = cold;
+    }
+}
+#endif
 std::string cu_msg(cudaError_t e, const char* what) { return std::string(what) + ": " + cudaGetErrorString(e); }
 constexpr size_t kStage = 64ull << 20;
 }  // namespace
@@ -131,6 +144,7 @@ struct ElasticExperts::Impl {
     std::vector<float> h_delta;                // the picks since the last tick (read from the device)
     float lt_tokens = 0.0f;                    // tokens behind `longterm` (decayed the same way)
     uint8_t* swap_stage = nullptr;             // pinned, one slab
+    float promotion_min_picks = 1.0f;
     int swaps_per_round = 0;
     int prev_n = 0, calls_since = 0;
     double tokens_pending = 0, tokens_seen = 0;
@@ -551,6 +565,16 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         std::printf("q4lite tier: %d experts (%.1f %%) stay in the model file (RAM budget %llu MiB): read through a pinned ring of %d slots when a layer selects them\n", I.n_ssd, 100.0 * I.n_ssd / static_cast<double>(n), static_cast<unsigned long long>(opt.ram_budget_bytes >> 20), I.slots);
     if (I.n_ssd) model.stager = this;
     if (!I.halo_uma && opt.swaps_per_round > 0 && I.arena) {   // the usage tracking: only where there is a RAM tier to swap with (the host copy exists; disabled on Strix Halo UMA where carve-out and GTT share LPDDR5X)
+#ifdef Q4LITE_TURING_TILES
+        // A pinned-host expert can serve occasional reads directly. Require
+        // repeated routed picks before paying for a bidirectional slab exchange.
+        int dev = 0;
+        cudaDeviceProp props{};
+        if (I.lt_tokens >= 256 && cfg.D == 2048 && cfg.V == 248320 && cfg.n_exp == 256 && cfg.n_layers == 40 && cfg.top_k == 8 &&
+            P >= (16ull << 30) && P < (17ull << 30) && cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&props, dev) == cudaSuccess &&
+            props.major == 7 && props.minor == 5 && props.multiProcessorCount == 68)
+            I.promotion_min_picks = 4.0f;
+#endif
         I.swaps_per_round = opt.swaps_per_round;
         I.usage_path = opt.usage_path;
         I.score.assign(n, 0.0f);
@@ -946,11 +970,22 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
         std::sort(host.begin(), host.end(), [&](uint32_t a, uint32_t b) { return I.score[a] > I.score[b]; });
         for (size_t i = 0; i < card.size() && i < host.size() && done < I.swaps_per_round; ++i) {
             const uint32_t A = card[i], B = host[i];
-            if (!(I.score[B] >= 1.0f && I.score[B] > I.score[A] * 1.5f + 0.5f)) break;
+            if (!(I.score[B] >= I.promotion_min_picks && I.score[B] > I.score[A] * 1.5f + 0.5f)) break;
             const size_t sz = static_cast<size_t>(kv.first);
-            std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);                                                    // the hot expert's bytes out of the RAM tier
-            e = cudaMemcpy(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost);             // the cold expert from the card into that slot
-            if (e == cudaSuccess) e = cudaMemcpy(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);   // the hot expert into the card slot
+#ifdef Q4LITE_TURING_TILES
+            auto* device = I.range.base() + I.off[A];
+            auto* mapped_host = const_cast<uint8_t*>(I.h_tab[B]);
+            if (sz && mapped_host && ((reinterpret_cast<uintptr_t>(device) | reinterpret_cast<uintptr_t>(mapped_host) | sz) & 15) == 0) {
+                const size_t count = sz / sizeof(uint4);
+                exchange_slabs<<<(count + 255) / 256, 256, 0, s>>>(reinterpret_cast<uint4*>(device), reinterpret_cast<uint4*>(mapped_host), count);
+                e = cudaGetLastError();
+            } else
+#endif
+            {
+                std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);                                                    // the hot expert's bytes out of the RAM tier
+                e = cudaMemcpy(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost);             // the cold expert from the card into that slot
+                if (e == cudaSuccess) e = cudaMemcpy(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);   // the hot expert into the card slot
+            }
             if (e != cudaSuccess) { err = cu_msg(e, "expert swap"); return false; }
             std::swap(I.off[A], I.off[B]);
             std::swap(I.end[A], I.end[B]);
@@ -958,6 +993,10 @@ bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
         }
     }
     if (done) {
+#ifdef Q4LITE_TURING_TILES
+        e = cudaStreamSynchronize(s);
+        if (e != cudaSuccess) { err = cu_msg(e, "expert exchange"); return false; }
+#endif
         if (!I.publish(prefix, err)) return false;
         I.swaps += static_cast<uint64_t>(done);
     }

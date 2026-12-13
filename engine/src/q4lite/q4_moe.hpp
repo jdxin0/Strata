@@ -67,6 +67,7 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
 struct GroupWork {
     int *perm = nullptr, *tile_e = nullptr, *tile_j = nullptr, *exp_start = nullptr, *exp_cnt = nullptr, *ntiles = nullptr;
     int max_tiles = 0, n_exp = 0, max_pairs = 0;
+    size_t device_slab_bytes = 0;   // contiguous VRAM extent starting at sec4
     int tn = 0;   // pairs per tile of the last grouped_tc_route
     // pre-split activations of the tensor-core kernels (grown on demand by grouped_tc_gu / grouped_tc_dn): fp16 hi / lo / mid terms and the inverse scale of every 64-group
     __half *xh = nullptr, *xl = nullptr, *xm = nullptr;

@@ -234,6 +234,15 @@ __global__ void k_halo_finite97(const float* __restrict__ lg, int V, int* __rest
         if (!isfinite(r[i])) flag[0] = 1;
 }
 
+// Match serve_detail::finite_row. A negative id reports failure without a second D2H.
+__global__ void k_check_pick(const float* lg, int V, int* id) {
+    bool bad = false;
+    for (int i = threadIdx.x * 97; i < V; i += blockDim.x * 97)
+        bad |= !isfinite(lg[i]);
+    const int any_bad = __syncthreads_or(bad);
+    if (threadIdx.x == 0 && any_bad) *id = -1;
+}
+
 // STRATA_HALO_Q4 fast form: dequant Q8_0 PLE hot-seed rows on GPU directly into ple_emb (one block per head slot; seed_idx[b] < 0 leaves the host-gathered miss slot intact).
 __global__ void k_halo_ple_seed_dequant(const uint8_t* __restrict__ q8_rows, int row_bytes, int head_dim, const int* __restrict__ seed_idx, float* __restrict__ ple_emb) {
     const int idx = seed_idx[blockIdx.x];
@@ -606,6 +615,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     // Volta sm_70 has +8.9% FP16 prompt-attn baseline KL; skip lossy 7-bit Q8Blk MoE activations on sm_70
     // so Balanced.strata FAST stays inside the +10% Golden KL gate while keeping 2.2x cublasLt prefill.
     const auto& act_bwp = bw::device_profile(opt.device);
+    cudaDeviceProp props{};
+    sm75_ = cudaGetDeviceProperties(&props, opt.device) == cudaSuccess && props.major == 7 && props.minor == 5;
     if ((bw::act_q8_on(opt.device) && !(act_bwp.cc_major == 7 && act_bwp.cc_minor == 0)) || opt.act_q8) {
         const size_t q8_m = std::min<size_t>(M, 64);
         if (!dalloc(&I.xr_q8, q8_m * (D / 64), "bw xr_q8", err) || !dalloc(&I.act_q8, q8_m * c.top_k * (c.I_moe / 64), "bw act_q8", err)) return false;
@@ -939,7 +950,8 @@ bool Q4Engine::last_streams(std::vector<float>& out, int rows, std::string& err)
     return cu_ok(cudaMemcpy(out.data(), p_->h, out.size() * sizeof(float), cudaMemcpyDeviceToHost), "streams D2H", err);
 }
 
-bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out) {
+bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out, bool checked_pick) {
+    if (checked_pick && (n_logits != 1 || !argmax_out)) { err = "checked_pick requires one output id"; return false; }
     Impl& I = *p_;
     const Q4Cfg& c = m_->cfg;
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
@@ -1401,6 +1413,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                                    (I.halo == 2 && I.batch && !I.seg && gpu::router_fused_ok_halo(c.n_exp, D, c.top_k, N))));   // (spec_verify: only STRATA_RDNA23 MTP windows set it)
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
+        static const bool fuse_count = env_int("STRATA_Q4_FUSE_ROUTE_COUNT", 1) != 0;
+        const bool inline_count = fuse_count && sm75_ && N == 1 && fused_router && !e.gate_bf16 && m_->d_usage;
         if (fused_router_wide) {
             for (int off = 0; off < N; off += 16) {
                 const int nb = std::min(16, N - off);
@@ -1418,14 +1432,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (e.gate_bf16) {
                 gpu::router_fused_bf16(e.gate_bf16, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);
             } else {
-                gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);   // router + shared-expert gate dot + softmax/top-k in one launch
+                gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st,
+                                  inline_count ? m_->d_usage + il * c.n_exp : nullptr);
             }
         } else {
             if (e.gate_bf16) gpu::gemv_bf16(e.gate_bf16, c.n_exp, D, I.x, N, I.rlog, st);
             else if (!gpu::gemv_f32_r9700(e.gate, c.n_exp, D, I.x, N, I.rlog, st)) L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
             gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
         }
-        if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
+        if (m_->d_usage && !inline_count) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
         if (gpu::rdna23_check_device(opt.device).active) {
@@ -1717,8 +1732,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else if (fuse_inject) gpu::moe_merge_inject_n(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // fused moe_merge + hc_inject
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
-    const bool use_vhead_bp = m_->vhead_bp.valid() && I.vhead_sc.arena != nullptr && n_logits > 0 && n_logits <= 64 && !I.seg && logits == nullptr &&
+    const bool use_vhead_bp = !checked_pick && m_->vhead_bp.valid() && I.vhead_sc.arena != nullptr && n_logits > 0 && n_logits <= 64 && !I.seg && logits == nullptr &&
                               (argmax_out != nullptr || (I.win_req && !I.win_sample) || I.tree_req);
+    auto select_checked = [&](cudaStream_t st) {
+        gpu::argmax_rows_q4(I.lg, 1, c.V, I.d_argmax, 0, st);
+        k_check_pick<<<1, 256, 0, st>>>(I.lg, c.V, I.d_argmax);
+    };
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
         if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
@@ -2231,7 +2250,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         int seg = 0;
         bool ok = true;
         auto run_seg = [&](const std::function<bool(cudaStream_t)>& body) -> bool {
-            std::vector<cudaGraphExec_t>& gxv = use_lsa_buckets
+            // Negative keys separate checked greedy graphs from ordinary logits graphs.
+            std::vector<cudaGraphExec_t>& gxv = checked_pick
+                ? I.gx_bucket(-2 - lsa_bucket_blocks)
+                : use_lsa_buckets
                 ? (use_vhead_bp ? I.gx_bp_bucket(lsa_bucket_blocks) : I.gx_bucket(lsa_bucket_blocks))
                 : (use_vhead_bp ? I.gx_bp() : I.gx());   // separate graph set for bit-plane lm_head greedy decode (never leaves I.lg stale)
             if (static_cast<int>(gxv.size()) <= seg) gxv.resize(seg + 1, nullptr);
@@ -2323,7 +2345,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         f_inject(st);
                     }
                 }
-                if (stop_attn < 0 && layers_here.back() + 1 == c.n_layers) f_final(st);
+                if (stop_attn < 0 && layers_here.back() + 1 == c.n_layers) {
+                    f_final(st);
+                    if (checked_pick) select_checked(st);
+                }
                 return true;
             });
             first = false;
@@ -2344,7 +2369,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
         }
         if (n_logits > 0 && argmax_out) {
-            if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
+            if (!checked_pick && !use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
             if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
             if (I.halo && I.d_fin) {   // STRATA_HALO_Q4: the serve loop's finite check of the rows, without their logits D2H
                 I.h_fin = 0;
@@ -2604,7 +2629,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
     }
     if (n_logits > 0 && argmax_out) {
-        if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
+        if (checked_pick) select_checked(s);
+        else if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
         if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
         if (I.halo && I.d_fin) {   // STRATA_HALO_Q4: the serve loop's finite check of the rows, without their logits D2H
             I.h_fin = 0;

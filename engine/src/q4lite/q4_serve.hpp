@@ -449,7 +449,14 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
         // STRATA_HALO_Q4 (Strix Halo): a greedy request without penalties takes its tokens from the device argmax (the first index of the maximum, as pick) and the device's finite check
         // (every 97th logit, as finite_row) instead of copying the 248,320 logits of every token to the host
-        const bool dev_pick = E.halo_mode() != 0 && q.temperature <= 0.0f && !q.has_penalty();
+        const bool greedy = q.temperature <= 0.0f && !q.has_penalty();
+        const char* pick_env = std::getenv("STRATA_Q4_GPU_PICK");
+        const bool checked = greedy && E.sm75() && !E.halo_mode() && !mm_req && !spec && !df2_run &&
+                             (!pick_env || pick_env[0] != '0');
+        const bool dev_pick = checked || (greedy && E.halo_mode() != 0);
+        // Validation only: append one raw float32 vocabulary row per generated token.
+        const char* dump = std::getenv("STRATA_Q4_DUMP_LOGITS");
+        const bool need_logits = !dev_pick || (dump && *dump);
         int dev_tok = -1;
         std::vector<const float*> crow;
         int done = start;
@@ -461,7 +468,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             const bool last = done + n >= T0;
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
             if (mm_req) chunk_rows(E, mp, done, n, crow);   // the picture rows of this chunk replace the token embeddings
-            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, (last && !dev_pick) ? &lg : nullptr, err, (last && dev_pick) ? &dev_tok : nullptr)) {
+            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, (last && need_logits) ? &lg : nullptr, err, (last && dev_pick) ? &dev_tok : nullptr, last && checked)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
@@ -508,6 +515,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
                 apply_penalties(lg.data(), V, q, tok, cnt);
                 next = pick(lg.data(), V, q, rng);
+            }
+            if (dump && *dump) {
+                FILE* f = std::fopen(dump, "ab");
+                const bool ok = f && std::fwrite(lg.data(), sizeof(float), V, f) == static_cast<size_t>(V);
+                if (!f || std::fclose(f) != 0 || !ok) { proto("ERR logits dump failed"); return 1; }
             }
             tok.push_back(next);
             ++made;
@@ -563,7 +575,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 if (!need_plain || made >= limit || std::string(finish) != "length") break;
                 const int pos0 = E.pos();
                 dev_tok = -1;
-                if (!E.forward(&tok.back(), 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
+                if (!E.forward(&tok.back(), 1, 1, need_logits ? &lg : nullptr, err, dev_pick ? &dev_tok : nullptr, checked)) {
                     proto("ERR forward: %s", err.c_str());
                     return 1;
                 }
@@ -600,7 +612,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
                 // no room for another window: feed the pending token and finish one token at a time
                 dev_tok = -1;
-                if (!E.forward(&tok.back(), 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
+                if (!E.forward(&tok.back(), 1, 1, need_logits ? &lg : nullptr, err, dev_pick ? &dev_tok : nullptr, checked)) {
                     proto("ERR forward: %s", err.c_str());
                     return 1;
                 }
@@ -608,7 +620,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 continue;
             }
             dev_tok = -1;
-            if (!E.forward(&next, 1, 1, dev_pick ? nullptr : &lg, err, dev_pick ? &dev_tok : nullptr)) {
+            if (!E.forward(&next, 1, 1, need_logits ? &lg : nullptr, err, dev_pick ? &dev_tok : nullptr, checked)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }

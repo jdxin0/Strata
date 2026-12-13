@@ -135,7 +135,7 @@ __device__ __forceinline__ float row_dot_f32(const float* __restrict__ w, const 
 
 // grid E / 8 + 1 blocks of 256 threads (8 warps): warp (b, w) computes row b * 8 + w; the extra last block computes the shared-expert gate dot in its warp 0.
 __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, const float* __restrict__ x, const float* __restrict__ sgw, int E, int D, int top_k, int norm_topk,
-                                                float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast) {
+                                                float* __restrict__ logits, float* __restrict__ sg, int* __restrict__ out_idx, float* __restrict__ out_w, unsigned int* __restrict__ ctr, bool fast, float* __restrict__ usage) {
     __shared__ int is_last;
     const int tok = blockIdx.y;
     x += static_cast<size_t>(tok) * D;
@@ -219,6 +219,9 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     if (lane < top_k) {
         out_idx[lane] = my_index;
+        // Single-token SM75 decode: reuse the selected index before it leaves the warp.
+        if (usage && static_cast<unsigned>(my_index) < static_cast<unsigned>(E))
+            atomicAdd(usage + my_index, 1.0f);
         out_w[lane] = norm_topk ? my_weight / csum : my_weight;
     }
     if (lane == 0) *ctr = 0;
@@ -424,9 +427,9 @@ __global__ void __launch_bounds__(256) k_gemv_bf16(const uint16_t* __restrict__ 
 bool router_fused_ok(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 16; }   // one ticket per token row (ctr[tok]): the engine allocates 32
 bool router_fused_ok_halo(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 256; }
 
-void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {
+void router_fused(const float* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s, float* usage) {
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
-    k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast);
+    k_router<<<dim3(E / 8 + 1, N), 256, 0, s>>>(gate, x, sgw, E, D, top_k, norm_topk ? 1 : 0, logits, sg, idx, w, ctr, fast, usage);
 }
 
 void router_fused_bf16(const uint16_t* gate, const float* x, const float* sgw, int E, int D, int top_k, bool norm_topk, int N, float* logits, float* sg, int* idx, float* w, unsigned int* ctr, cudaStream_t s) {

@@ -92,7 +92,7 @@ public:
     int vocab() const { return m_ ? m_->cfg.V : 0; }
     // Runs ids[0..N) at positions pos .. pos+N-1.  Logits of the LAST n_logits of them go to `logits` [n_logits][V].
     // argmax_out (optional, n_logits ints): the greedy token of each returned logits row, computed on the device (logits may then be null: no logits D2H)
-    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
+    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr, bool checked_pick = false);
     // the residual streams [N][hc*D] after the last layer for the last forward() (for the R39 comparison)
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).
@@ -151,6 +151,7 @@ public:
     // device [rows][hc*D]: the residual streams after layer 39 of the last forward() / forward_spec() (the MTP drafter's input); valid until the next forward
     const float* streams_dev() const;
     cudaStream_t stream() const;
+    bool sm75() const { return sm75_; }
     // STRATA_HALO_Q4 (Strix Halo, q4_halo.hpp): 0 = off (the stock paths), 1 = exact form, 2 = fast form; decided by init() for opt.device (card-guarded)
     int halo_mode() const;
     // STRATA_HALO_Q4 only: after a forward() that returned argmax_out, false when a logits row had a non-finite value at the indices the serve loop samples (every 97th, finite_row)
@@ -163,6 +164,7 @@ public:
     double last_forward_ms = 0;
 
 private:
+    bool sm75_ = false;
     struct Impl;
     std::unique_ptr<Impl> p_;
     GpuModel* m_ = nullptr;

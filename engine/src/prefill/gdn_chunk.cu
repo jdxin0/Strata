@@ -109,6 +109,20 @@ __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ 
         const int t = p / CH, s = p % CH;
         if (s > t) continue;
         const float dec = expf(gcum[(base + t) * HV + hh] - gcum[(base + s) * HV + hh]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        // Reuse each shared K pair for both dot products without changing either reduction.
+        float pq = 0.0f, pq1 = 0.0f, pk = 0.0f, pk1 = 0.0f;
+#pragma unroll 4
+        for (int i = 0; i < S; i += 2) {
+            const float k0 = ks[KKT_AT(s, i)], k1 = ks[KKT_AT(s, i + 1)];
+            pq = fmaf(qs[KKT_AT(t, i)], k0, pq);
+            pq1 = fmaf(qs[KKT_AT(t, i + 1)], k1, pq1);
+            pk = fmaf(ks[KKT_AT(t, i)], k0, pk);
+            pk1 = fmaf(ks[KKT_AT(t, i + 1)], k1, pk1);
+        }
+        Pp[t * CH + s] = (pq + pq1) * dec;
+        if (s < t) Ap[t * CH + s] = (pk + pk1) * dec * beta[(base + t) * HV + hh];
+#else
         float pq = 0.0f, pq1 = 0.0f;
 #pragma unroll 4
         for (int i = 0; i < S; i += 2) {
@@ -125,6 +139,7 @@ __global__ void __launch_bounds__(128) gdn_chunk_kkt_kernel(float* __restrict__ 
             }
             Ap[t * CH + s] = (pk + pk1) * dec * beta[(base + t) * HV + hh];
         }
+#endif
     }
 }
 

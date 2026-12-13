@@ -1118,7 +1118,12 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
     float* Sx = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_tab) + ((C == 1 || C == 7) ? 2048 : 0));
     float* Cb = reinterpret_cast<float*>(smem);   // the staging area and the weight tile again, after the last group
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+#ifdef Q4LITE_TURING_TILES
+    // The dense S8 launch transposes the grid. Expert tiles always supply pairs.
+    const int row0 = (C == 8 && !pairs && DirectWeights ? blockIdx.y : blockIdx.x) * kTcM;
+#else
     const int row0 = blockIdx.x * kTcM;
+#endif
     const int nsb = K >> 8, ngr = K >> 6;   // nsb: superblocks per weight row
     const int wr = tid >> 1, half_ = (tid & 1) * 32;
     const bool row_ok = row0 + wr < rows;
@@ -1348,7 +1353,7 @@ __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, co
 #endif
 }
 
-// dense GEMM: out[t][r] = W_row(r) . x[t] for tokens t < N (x pre-split like the experts' activations), tile (row block blockIdx.x, token tile blockIdx.y, K slice blockIdx.z of nz): the slice's
+// dense GEMM: out[t][r] = W_row(r) . x[t] for tokens t < N (x pre-split like the experts' activations), tile (row block, token tile, K slice blockIdx.z of nz): the slice's
 // partial sums go to out + z * zstride (the caller sums the slices)
 template <int C, int MODE, int TN, int L = 0>
 __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
@@ -1358,7 +1363,11 @@ __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W,
 #else
     extern __shared__ __align__(128) uint8_t smem[];
     const int nsb = K >> 8, per = nsb / gridDim.z;
+#ifdef Q4LITE_TURING_TILES
+    const int tok0 = (C == 8 ? blockIdx.x : blockIdx.y) * TN;
+#else
     const int tok0 = blockIdx.y * TN;
+#endif
     tc_body<C, true, MODE, TN, L, C == 8>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, xh, xl, xm, xs, out + blockIdx.z * zstride, out_stride, e8p);
 #endif
 }
@@ -2069,7 +2078,11 @@ void dense_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, flo
         if (lut_mode() != 0) kern = k_tc_dense<C, MODE, TN, 1>;
     }
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-    const dim3 grid((rows + kTcM - 1) / kTcM, (N + TN - 1) / TN, nz);
+    dim3 grid((rows + kTcM - 1) / kTcM, (N + TN - 1) / TN, nz);
+#ifdef Q4LITE_TURING_TILES
+    // Consecutive CTAs read the same weight tile across token blocks.
+    if constexpr (C == 8) std::swap(grid.x, grid.y);
+#endif
     kern<<<grid, 128, smem, s>>>(W, rows, K, N, g.xh, g.xl, g.xm, g.xs, out, out_stride, zstride, e8p_dev());
 }
 template <int C, int MODE>
@@ -2099,7 +2112,7 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
 #include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 tensor-core dense GEMM launchers
 }  // namespace
 
-bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+static bool dense_impl(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse) {
     if ((!W && !(code == 8 && qp && ep)) || (K & 255) || N < 1 || rows < 1) return false;
     {
         int dv = 0;
@@ -2135,7 +2148,8 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     if (bw::cublaslt_on(dev) && (code == 8 || code == 6) && (N >= 512 && rows >= 256 && K >= 256)) {
         if (bw_dense_gemm_cublaslt_fp8(W, code, qp, ep, rows, K, x, N, out, out_stride, dev, s)) return true;
     }
-    if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
+    if (!reuse && (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s)
+                      : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s))) return false;
     if (i8 && bw::pf_i8_bw_on(dev) && code == 8 && qp && ep && N >= 16) {
         if (bw_dense_gemm_qp(qp, ep, rows, K, N, i8, reinterpret_cast<const int8_t*>(ws->g.xh),
                              reinterpret_cast<const int8_t*>(ws->g.xl), ws->g.xs, out, out_stride, dev, s)) {
@@ -2206,6 +2220,19 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     if (nz > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, nz, zstride, N, rows, out, out_stride);
     return true;
 }
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    return dense_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, false);
+}
+
+// Two unpacked HC matrices share the same rotated input and split workspace.
+bool dense_hc_pair(const uint8_t* down, int down_rows, const uint8_t* inject, int inject_rows,
+                   int K, const float* x, int N, float* t, float* raw, cudaStream_t s) {
+    if (g_pf_i8_dense > 0 || !down || !inject) return false;
+    // Neither call can take a packed or int8 shortcut. No other projection intervenes.
+    return dense_impl(down, 8, down_rows, K, nullptr, nullptr, x, N, t, down_rows, s, false) &&
+           dense_impl(inject, 8, inject_rows, K, nullptr, nullptr, x, N, raw, inject_rows, s, true);
+}
+
 bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     return dense_gemm(W, code, rows, K, qp, ep, x, N, out, out_stride, s);
 }

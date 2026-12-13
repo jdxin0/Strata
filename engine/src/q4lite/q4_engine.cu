@@ -957,6 +957,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (N < 1 || N > opt.max_tokens) { err = "forward: N must be 1.." + std::to_string(opt.max_tokens); return false; }
     if (!I.batch && pos_ + N > opt.max_ctx) { err = "forward: context full (" + std::to_string(opt.max_ctx) + ")"; return false; }   // (a batched step checks every slot's position in forward_batch / forward_segments)
     if (!I.batch && opt.kv_elastic && !I.mix->ensure_ctx(pos_ + N, err)) return false;   // Q4-ELASTIC: map the KV chunks this call needs (the expert tier gives them up); a batched step does it per slot
+#if !defined(STRATA_USE_HIP)
+    // Predict the next chunk's cold experts before the tracker consumes its counters.
+    // The actual route still uses the current slab table, including any promotions.
+    const bool predict = sm75_ && m_->d_usage && !specmoeoff::async_elastic_on() && !I.loop;
+    std::vector<float> last_hits;
+    if (predict && I.pf_stage_nbuf && N >= 64 && pos_ > 0 && !I.batch && !I.win_req) {
+        last_hits.resize(I.pf_slabs_n);
+        if (!cu_ok(cudaMemcpyAsync(last_hits.data(), m_->d_usage, last_hits.size() * sizeof(float), cudaMemcpyDeviceToHost, I.s),
+                   "prefill expert counts", err) || !cu_ok(cudaStreamSynchronize(I.s), "prefill expert counts sync", err)) return false;
+    }
+#endif
     if (m_->tracker && !m_->tracker->tick(N, I.s, err)) return false;   // Q4-ELASTIC: the usage counts are read, hot experts swapped in between two forward() calls (also in batched steps: the counts cover the rows of every slot)
     if (!I.spec_off_inited && (specmoeoff::specmoeoff_on() || specmoeoff::more_prefetch_on() || specmoeoff::ple_spec_batch_on())) {
         I.spec_off_inited = true;
@@ -978,17 +989,19 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     if (I.lru.active() && N <= 4) I.lru.sync_residency(*m_, I.s);
     // Stage 8: Lazily allocate double-buffered ping-pong VRAM stager on dedicated copy stream for partial-VRAM prefill
-    if (!I.pf_stage_tried && N >= 64 && !I.batch && !I.win_req && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && bw::host_stage_on(opt.device)) {
+    if (!I.pf_stage_tried && N >= 64 && !I.batch && !I.win_req && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && (predict || bw::host_stage_on(opt.device))) {
         I.pf_stage_tried = true;
         size_t freeb = 0, totb = 0;
         // Keep >= 384 MiB free headroom so subsequent decode/verify CUDA graphs & cuBLASLt scratch never OOM on 12-24 GB cards
         if (cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (448ULL << 20)) {
             const size_t avail = freeb - (384ULL << 20);
             const size_t nsl = static_cast<size_t>(c.n_layers) * static_cast<size_t>(c.n_exp);
-            int want_nbuf = (avail >= (256ULL << 20)) ? 2 : 1;
+            int want_nbuf = (predict || avail >= (256ULL << 20)) ? 2 : 1;
             size_t cap = (want_nbuf == 2) ? (std::min<size_t>(256ULL << 20, avail / 2) & ~size_t(255))
                                           : (std::min<size_t>(256ULL << 20, avail) & ~size_t(255));
-            bool ok_st = (cap >= (64ULL << 20)) &&
+            // Only stage recently used slabs on Turing. Bound scratch independently of expert residency.
+            if (predict) cap = 16ULL << 20;
+            bool ok_st = (predict || cap >= (64ULL << 20)) &&
                          cudaStreamCreateWithFlags(&I.s_copy, cudaStreamNonBlocking) == cudaSuccess &&
                          cudaEventCreateWithFlags(&I.ev_stage_done[0], cudaEventDisableTiming) == cudaSuccess &&
                          cudaEventCreateWithFlags(&I.ev_stage_done[1], cudaEventDisableTiming) == cudaSuccess &&
@@ -1021,7 +1034,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
         }
     }
-    const bool pf_stage_active = (N >= 64 && !I.batch && !I.win_req && I.pf_stage_nbuf > 0 && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs != nullptr && !I.loop);
+    const bool pf_stage_active = (!predict || !last_hits.empty()) && (N >= 64 && !I.batch && !I.win_req && I.pf_stage_nbuf > 0 && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs != nullptr && !I.loop);
     std::vector<uint8_t> pf_layer_staged(pf_stage_active ? static_cast<size_t>(c.n_layers) : 0u, 0u);
     auto enqueue_stage_layer = [&](int il, int slot) {
         const int lb = il * c.n_exp;
@@ -1035,13 +1048,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const uint8_t* sp = I.h_pf_slabs_cur[k];
             const size_t bb = static_cast<size_t>(m_->experts[k].body_bytes);
             const size_t ab = (bb + 255u) & ~size_t(255);
-            if (!m_->expert_in_vram[k] && sp && bb > 0 && off + ab <= I.pf_stage_cap) {
+            if ((!predict || last_hits[k] > 0) && !m_->expert_in_vram[k] && sp && bb > 0 && off + ab <= I.pf_stage_cap) {
                 size_t run_bytes = bb;
                 const size_t off0 = off;
                 h_dst[e_i] = dst_buf + off;
                 off += ab;
                 int e_j = e_i + 1;
-                while (e_j < c.n_exp) {
+                while (!predict && e_j < c.n_exp) {
                     const int kj = lb + e_j;
                     const uint8_t* spj = I.h_pf_slabs_cur[kj];
                     const size_t bbj = static_cast<size_t>(m_->experts[kj].body_bytes);
@@ -1230,12 +1243,20 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 } else {
                     gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
                     L::fwht128(I.hn, I.rot, N, HD, st);
-                    gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
+                    bool paired = false;
+#if !defined(STRATA_USE_HIP)
+                    // Issue inject before up can overwrite the stream's activation split.
+                    if (sm75_ && N >= 16 && !g_win_gemv && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+                        hw.down.code == 8 && hw.inject.code == 8 && !hw.down.qp && !hw.inject.qp &&
+                        hw.down.cols == HD && hw.inject.cols == HD && hw.down.rows == c.hc_rank && hw.inject.rows == c.hc)
+                        paired = gpu::dense_hc_pair(hw.down.p, c.hc_rank, hw.inject.p, c.hc, HD, I.rot, N, I.t, I.raw, st);
+#endif
+                    if (!paired) gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
                     gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
                     L::fwht128(I.t, I.trot, N, c.hc_rank, st);
                     gemv_dense(hw.up, I.trot, N, I.u, HD, st);
                     gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
-                    if (has_data(hw.inject)) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+                    if (!paired && has_data(hw.inject)) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
                 }
             }
         }

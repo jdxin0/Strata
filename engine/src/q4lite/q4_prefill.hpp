@@ -19,6 +19,11 @@ extern int g_pf_i8_dense;      // the same for the dense projections (dense_gemm
 extern int g_moe_unified_override;   // -1 = follow env (STRATA_Q4_MOE_UNIFIED), 0 = force off, 1 = force on (parity tests)
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+#if !defined(STRATA_USE_HIP)
+// Two unpacked HC matrices share the same rotated input and split workspace.
+bool dense_hc_pair(const uint8_t* down, int down_rows, const uint8_t* inject, int inject_rows,
+                   int K, const float* x, int N, float* t, float* raw, cudaStream_t s);
+#endif
 // STRATA_HALO_Q4: dense_gemm reusing the activation split already in stream s's workspace (same x, N, K as the immediately preceding dense_gemm call)
 bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 // STRATA_HALO_Q4: fused FWHT-128 + INT8 activation split + dense_gemm (eliminates intermediate rotated float buffer)

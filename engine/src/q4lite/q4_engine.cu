@@ -1081,7 +1081,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             int want_nbuf = (predict || avail >= (256ULL << 20)) ? 2 : 1;
             size_t cap = (want_nbuf == 2) ? (std::min<size_t>(256ULL << 20, avail / 2) & ~size_t(255))
                                           : (std::min<size_t>(256ULL << 20, avail) & ~size_t(255));
-            // Only stage recently used slabs on Turing. Bound scratch independently of expert residency.
+            // Keep a small persistent fallback on Turing. Larger transfers use temporary storage below.
             if (predict) cap = 16ULL << 20;
             bool ok_st = (predict || cap >= (64ULL << 20)) &&
                          cudaStreamCreateWithFlags(&I.s_copy, cudaStreamNonBlocking) == cudaSuccess &&
@@ -1117,11 +1117,31 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
     }
     const bool pf_stage_active = (!predict || !last_hits.empty()) && (N >= 64 && !I.batch && !I.win_req && I.pf_stage_nbuf > 0 && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs != nullptr && !I.loop);
+    // After the first chunk the SM75 route predictor can fill a larger slab
+    // during attention. Borrow only free memory for this forward: both the
+    // expert placement and the later decode cache keep their original budgets.
+    struct PrefillScratch {
+        uint8_t* data = nullptr;
+        ~PrefillScratch() { if (data) cudaFree(data); }
+    } scratch;
+    constexpr size_t prefill_bytes = 224ull << 20;
+    constexpr size_t headroom = 144ull << 20;  // leave space for lazy CUDA allocations
+    size_t available = 0, total = 0;
+    if (pf_stage_active && predict && !opt.capture && I.pf_stage_nbuf == 2 &&
+        cudaMemGetInfo(&available, &total) == cudaSuccess &&
+        available > prefill_bytes + headroom) {
+        if (cudaMalloc(&scratch.data, prefill_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            scratch.data = nullptr;
+        }
+    }
+    const bool pingpong = !scratch.data && I.pf_stage_nbuf == 2;
     std::vector<uint8_t> pf_layer_staged(pf_stage_active ? static_cast<size_t>(c.n_layers) : 0u, 0u);
     auto enqueue_stage_layer = [&](int il, int slot) {
         const int lb = il * c.n_exp;
         const uint8_t** h_dst = I.h_pf_slabs_staged + lb;
-        uint8_t* dst_buf = I.pf_stage_buf[slot];
+        uint8_t* dst_buf = scratch.data ? scratch.data : I.pf_stage_buf[slot];
+        const size_t cap = scratch.data ? prefill_bytes : I.pf_stage_cap;
         size_t off = 0;
         int e_i = 0;
         bool staged_any = false;
@@ -1130,7 +1150,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const uint8_t* sp = I.h_pf_slabs_cur[k];
             const size_t bb = static_cast<size_t>(m_->experts[k].body_bytes);
             const size_t ab = (bb + 255u) & ~size_t(255);
-            if ((!predict || last_hits[k] > 0) && !m_->expert_in_vram[k] && sp && bb > 0 && off + ab <= I.pf_stage_cap) {
+            if ((!predict || last_hits[k] > 0) && !m_->expert_in_vram[k] && sp && bb > 0 && off + ab <= cap) {
                 size_t run_bytes = bb;
                 const size_t off0 = off;
                 h_dst[e_i] = dst_buf + off;
@@ -1141,7 +1161,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     const uint8_t* spj = I.h_pf_slabs_cur[kj];
                     const size_t bbj = static_cast<size_t>(m_->experts[kj].body_bytes);
                     const size_t abj = (bbj + 255u) & ~size_t(255);
-                    if (!m_->expert_in_vram[kj] && spj == sp + run_bytes && (run_bytes & 255u) == 0 && bbj == abj && off + abj <= I.pf_stage_cap) {
+                    if (!m_->expert_in_vram[kj] && spj == sp + run_bytes && (run_bytes & 255u) == 0 && bbj == abj && off + abj <= cap) {
                         h_dst[e_j] = dst_buf + off;
                         run_bytes += bbj;
                         off += abj;
@@ -1725,13 +1745,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #if !defined(STRATA_USE_HIP)
             int pf_slot = 0;
             if (pf_stage_active && !eff_slabs) {
-                pf_slot = (I.pf_stage_nbuf == 2) ? (il & 1) : 0;
+                pf_slot = pingpong ? (il & 1) : 0;
                 if (pf_layer_staged[il]) {
                     cudaStreamWaitEvent(st, I.ev_stage_done[pf_slot], 0);
                     eff_slabs = I.d_pf_stage_slabs;
                 }
                 // Overlap layer il+1 PCIe DMA on s_copy with layer il's k_tc8 + layer il+1's hc/gdn/attn!
-                if (I.pf_stage_nbuf == 2 && il + 1 < c.n_layers) {
+                if (pingpong && il + 1 < c.n_layers) {
                     const int next_slot = (il + 1) & 1;
                     if (il >= 1) cudaStreamWaitEvent(I.s_copy, I.ev_moe_done[next_slot], 0);
                     enqueue_stage_layer(il + 1, next_slot);
@@ -1808,7 +1828,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #if !defined(STRATA_USE_HIP)
             if (pf_stage_active) {
                 cudaEventRecord(I.ev_moe_done[pf_slot], st);
-                if (I.pf_stage_nbuf == 1 && il + 1 < c.n_layers) {
+                // A single temporary slab suffices. Delay the next transfer until
+                // this layer finishes its mapped reads to avoid PCIe contention.
+                if (!pingpong && il + 1 < c.n_layers) {
                     cudaStreamWaitEvent(I.s_copy, I.ev_moe_done[0], 0);
                     enqueue_stage_layer(il + 1, 0);
                 }

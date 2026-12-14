@@ -4,6 +4,7 @@
 // Speculative verify (checkpoint / rollback): after checkpoint() the next forward of N <= 16 tokens runs every GDN layer in verify mode (outputs only, the recurrent
 // state and the conv history are NOT written; the inputs are kept) and every attention layer with an undo record for the indexer's raw tail.  rollback(pos0, n_keep)
 // then commits the first n_keep tokens (n_keep = N accepts the whole window).  A window that is not followed by rollback() is committed in full by the next forward.
+#include "q4_gemv.hpp"
 #include "q4_attn.hpp"
 #include "q4_arch_switches.hpp"
 #include "q4_batch_bw.hpp"
@@ -61,6 +62,10 @@ public:
         base_ = 0;
         use_halo_ = halo_q4_on(opt.device);
         use_r9700_reuse_ = r9700_pf_on(opt.device) && r9700_pf_env_sub("STRATA_R9700_Q4_PF_REUSE", true);
+#if !defined(STRATA_USE_HIP)
+        cudaDeviceProp prop{};
+        fuse_kvi_ = cudaGetDeviceProperties(&prop, opt.device) == cudaSuccess && prop.major == 7 && prop.minor == 5 && prop.multiProcessorCount == 68;
+#endif
         use_batched_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_BATCH_MIXERS", true);
         use_gdn_bf16_ = (S_ >= 2) && gdn_bf16_enabled();
         use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
@@ -784,9 +789,17 @@ public:
         const Q4Cfg& c = m_->cfg;
         (void) x;
         gemv_dense(W.q, xr, 1, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, 1, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, 1, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, 1, pj_ix_, as_.ix_width(), s);
+        const auto file8 = [](const DevMat& w) {
+            return w.p && !w.qp && w.cols == 2048 && w.code == 8 && !(w.rows & 1) && !s8f_skip().count(w.p);
+        };
+        if (fuse_kvi_ && d_s8f_on() && !g_halo_dense_q8 && d_gemv_nmax() >= 1 && W.k.rows == W.v.rows &&
+            file8(W.k) && file8(W.v) && file8(W.ix_qk)) {
+            gpu::gemv_s8f_kvi(W.k.p, W.v.p, W.ix_qk.p, W.k.rows, W.ix_qk.rows, xr, pj_k_, pj_v_, pj_ix_, s);
+        } else {
+            gemv_dense(W.k, xr, 1, pj_k_, c.kv_dim(), s);
+            gemv_dense(W.v, xr, 1, pj_v_, c.kv_dim(), s);
+            gemv_dense(W.ix_qk, xr, 1, pj_ix_, as_.ix_width(), s);
+        }
         if (!attn_decode_dev(as_, a.w, a.st, asc_, dec_, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err, decode_active_blocks_)) return false;
         L::fwht128(pj_o_, pj_r_, 1, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, 1, y, D_, s);
@@ -1244,6 +1257,7 @@ private:
     int32_t* d_bpos_ = nullptr;
     bool verify_mode_ = false, global_ = false;
     bool use_halo_ = false, use_r9700_reuse_ = false, use_batched_ = false, use_gdn_bf16_ = false, use_radix_ = false;
+    bool fuse_kvi_ = false;
     StrixRadixPagedArena radix_arena_;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
     KvElastic* ke_ = nullptr;

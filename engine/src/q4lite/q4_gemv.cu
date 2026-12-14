@@ -288,11 +288,11 @@ __global__ void __launch_bounds__(128) k_s8_nt(const void* __restrict__ qv, cons
 // apart): the 8 codes of a lane are read as aligned 32-bit words (two words, or three and a funnel shift when the superblock phase is 2 mod 4: warp-uniform) and the group scale is
 // computed with the expression of ling32's repack_s8 (Dh * (u / 255.0f)), so every result is bit-identical to k_s8_split over the packed copy.  No packed copy needed (cards that are short of VRAM).
 template <int WPR, int UNR, int NT>
-__global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
+__device__ __forceinline__ void s8f_block(int block, const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
     constexpr int RPB = 4 / WPR;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row_in_block = warp / WPR, part = warp % WPR;
-    const int row = blockIdx.x * RPB + row_in_block;
+    const int row = block * RPB + row_in_block;
     const int nsb = K >> 8;
     float acc[NT];
 #pragma unroll
@@ -354,6 +354,24 @@ __global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W
             }
         }
     }
+}
+
+template <int WPR, int UNR, int NT>
+__global__ void __launch_bounds__(128) k_s8f_split(const uint8_t* __restrict__ W, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
+    s8f_block<WPR, UNR, NT>(blockIdx.x, W, rows, K, x, out, out_stride, nv);
+}
+
+// All three projections have K=2048 and use two warps per row.
+// Whole blocks select a matrix, preserving the two-part reduction.
+__global__ void __launch_bounds__(128) k_s8f_kvi(const uint8_t* k, const uint8_t* v, const uint8_t* ix, int rows, int ix_rows,
+                                                const float* x, float* out_k, float* out_v, float* out_ix) {
+    const int id = blockIdx.x;
+    const int half_rows = rows / 2;
+    const int block = id < half_rows ? id : id < rows ? id - half_rows : id - rows;
+    const int n = id < rows ? rows : ix_rows;
+    const uint8_t* mat = id < half_rows ? k : id < rows ? v : ix;
+    float* out = id < half_rows ? out_k : id < rows ? out_v : out_ix;
+    s8f_block<2, 8, 1>(block, mat, n, 2048, x, out, n, 1);
 }
 
 template <int NT>
@@ -543,6 +561,11 @@ void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu,
         else if (nb <= 12) launch_swiglu2<12>(qg, epg, qu, epu, rows, K, xb, ob, out_stride, nb, s);
         else launch_swiglu2<16>(qg, epg, qu, epu, rows, K, xb, ob, out_stride, nb, s);
     }
+}
+
+void gemv_s8f_kvi(const uint8_t* k, const uint8_t* v, const uint8_t* ix, int rows, int ix_rows,
+                  const float* x, float* out_k, float* out_v, float* out_ix, cudaStream_t s) {
+    k_s8f_kvi<<<rows + ix_rows / 2, 128, 0, s>>>(k, v, ix, rows, ix_rows, x, out_k, out_v, out_ix);
 }
 
 }  // namespace strata::q4lite::gpu

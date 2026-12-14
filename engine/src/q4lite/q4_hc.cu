@@ -29,7 +29,46 @@ namespace {
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float siluf_(float x) { return x / (1.0f + expf(-x)); }
 
-// grid (hc, N), block 256: one group of D = 2048 values per block (D must be 2048: 8 warps x 2 slices x 128)
+#ifdef Q4LITE_TURING_TILES
+// Two CTAs per group repeat the same ordered RMS reduction. Each then
+// owns eight FWHT slices, with no shared transpose or second barrier.
+__global__ void __launch_bounds__(256) k_hc_norm_half(const float* h, const float* w, float eps, float* hn, float* rot) {
+    __shared__ float sh[8];
+    const int base = blockIdx.x * 2048;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float ss = 0.0f;
+#pragma unroll
+    for (int d = threadIdx.x; d < 2048; d += 256) {
+        const float a = h[base + d];
+        ss += a * a;
+    }
+    for (int off = 16; off >= 1; off >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, off);
+    if (lane == 0) sh[warp] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int i = 0; i < 8; ++i) tot += sh[i];
+    const float r = rsqrtf(tot / 2048.0f + eps);
+    const int pos = base + blockIdx.y * 1024 + threadIdx.x * 4;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = h[pos + i] * r * (1.0f + w[pos + i]);
+    *reinterpret_cast<float4*>(hn + pos) = make_float4(v[0], v[1], v[2], v[3]);
+    dk::fwht128_warp(v, lane);
+    *reinterpret_cast<float4*>(rot + pos) = make_float4(v[0], v[1], v[2], v[3]);
+}
+
+// t is scratch. Transform it once for all 256 consumer blocks.
+__global__ void k_hc_transform(float* t) {
+    const int i = threadIdx.x * 4;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = siluf_(t[i + j] * 0.25f);
+    dk::fwht128_warp(v, threadIdx.x & 31);
+    *reinterpret_cast<float4*>(t + i) = make_float4(v[0], v[1], v[2], v[3]);
+}
+#endif
+
+// One group per block, eight warps with two 128-element slices each.
 __global__ void __launch_bounds__(256) k_hc_norm_rot(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn, float* __restrict__ rot) {
     __shared__ float sh[32];
     __shared__ float tile[2048];
@@ -395,11 +434,12 @@ __device__ __forceinline__ void ld_s8f(const uint8_t* sbp, int g, int idx0, uint
     }
 }
 
+template <int NSB>
 __global__ void __launch_bounds__(128) k_s8_split2f(const uint8_t* __restrict__ wa, int rows_a, const uint8_t* __restrict__ wb, int K, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool isb = static_cast<int>(blockIdx.x) >= rows_a;
     const int row = isb ? blockIdx.x - rows_a : blockIdx.x;
-    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const int nsb = NSB ? NSB : K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
     const uint8_t* wr = (isb ? wb : wa) + static_cast<size_t>(row) * nsb * 262;
     float acc = 0.0f;
 #pragma unroll 8
@@ -426,19 +466,24 @@ __global__ void __launch_bounds__(128) k_s8_split2f(const uint8_t* __restrict__ 
 #ifdef Q4LITE_TURING_TILES
 // Eight warps share one transformed vector. Each warp reduces the four
 // residual branches for one dimension in their original order.
+template <bool Ready>
 __global__ void __launch_bounds__(256) k_hc_up_mix_warp(const float* __restrict__ t, const uint8_t* __restrict__ wu,
                                                        const float* __restrict__ hn, int D, float* __restrict__ x) {
-    __shared__ __align__(16) float transformed[256];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (warp < 2) {
-        float v[4];
-        const int i = warp * 128 + lane * 4;
+    const float* transformed = t;
+    if constexpr (!Ready) {
+        __shared__ __align__(16) float tmp[256];
+        if (warp < 2) {
+            float v[4];
+            const int i = warp * 128 + lane * 4;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] = siluf_(t[i + j] * 0.25f);
-        dk::fwht128_warp(v, lane);
-        *reinterpret_cast<float4*>(transformed + i) = make_float4(v[0], v[1], v[2], v[3]);
+            for (int j = 0; j < 4; ++j) v[j] = siluf_(t[i + j] * 0.25f);
+            dk::fwht128_warp(v, lane);
+            *reinterpret_cast<float4*>(tmp + i) = make_float4(v[0], v[1], v[2], v[3]);
+        }
+        __syncthreads();
+        transformed = tmp;
     }
-    __syncthreads();
     const int d = blockIdx.x * 8 + warp;
     const float4* src = reinterpret_cast<const float4*>(transformed) + lane * 2;
     const float4 lo = src[0], hi = src[1];
@@ -970,12 +1015,32 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
 
 void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, float* hn, float* rot, float* t, float* raw,
                      float* x, cudaStream_t s) {
+#ifdef Q4LITE_TURING_TILES
+    if (hc == 4 && rank == 256 && D == 2048) {
+        // The device is fixed during graph capture. Recheck on device switches.
+        static thread_local int cached = -1;
+        static thread_local bool tu102 = false;
+        int dev = -1;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev != cached) {
+            cudaDeviceProp p{};
+            tu102 = cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major == 7 && p.minor == 5 && p.multiProcessorCount == 68;
+            cached = dev;
+        }
+        if (dev == cached && tu102) {
+            k_hc_norm_half<<<dim3(4, 2), 256, 0, s>>>(h, norm_w, eps, hn, rot);
+            k_s8_split2f<32><<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, 8192, rot, t, raw);
+            k_hc_transform<<<1, 64, 0, s>>>(t);
+            k_hc_up_mix_warp<true><<<256, 256, 0, s>>>(t, w_up, hn, D, x);
+            return;
+        }
+    }
+#endif
     k_hc_norm_rot<<<dim3(hc, 1), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     const int K = hc * D;
-    k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
+    k_s8_split2f<0><<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
 #ifdef Q4LITE_TURING_TILES
     if (hc == 4 && rank == 256 && D % 8 == 0) {
-        k_hc_up_mix_warp<<<D / 8, 256, 0, s>>>(t, w_up, hn, D, x);
+        k_hc_up_mix_warp<false><<<D / 8, 256, 0, s>>>(t, w_up, hn, D, x);
         return;
     }
 #endif

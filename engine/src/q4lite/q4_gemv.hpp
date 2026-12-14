@@ -16,4 +16,8 @@ void gemv2_swiglu_s8_split(const int8_t* qg, const float* epg, const int8_t* qu,
 // the same over the file form of an S8_K matrix (262-byte superblocks), bit-identical to gemv_s8_split of the packed copy; N = 1..4, K % 256 == 0
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 
+// One token, even row counts, K=2048, file-form S8_K.
+void gemv_s8f_kvi(const uint8_t* k, const uint8_t* v, const uint8_t* ix, int rows, int ix_rows,
+                  const float* x, float* out_k, float* out_v, float* out_ix, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu

@@ -49,6 +49,46 @@ namespace strata::q4lite {
 namespace L = strata::ling32::gpu;
 
 namespace {
+
+#if !defined(STRATA_USE_HIP)
+// One immutable expert per layer. The elastic tier can swap the contents of two
+// addresses between tokens, so key by global expert ID, never by slab pointer.
+struct DecodeSlot {
+    int key;    // expert ID + 1, zero for an empty slot
+    int fill;   // current miss, or -1
+};
+
+__global__ void select_decode_slab(int layer, int n_exp, const int* idx, const uint8_t* base, size_t span,
+                                   const uint8_t* const* slabs, const uint8_t** selected, DecodeSlot* slots,
+                                   uint8_t* dst) {
+    const int lane = threadIdx.x;
+    const int e = layer * n_exp + idx[lane & 7];
+    const uint8_t* src = slabs[e];
+    // The elastic VRAM range is a prefix of the reserved expert address space.
+    const bool host = reinterpret_cast<uintptr_t>(src) - reinterpret_cast<uintptr_t>(base) >= span;
+    const unsigned hits = __ballot_sync(0xffffffff, host && slots[layer].key == e + 1);
+    const unsigned cold = __ballot_sync(0xffffffff, host);
+    const int pick = __ffs(hits ? hits : cold) - 1;
+    const int id = __shfl_sync(0xffffffff, e, pick & 31);
+    if (lane < 8) selected[e] = lane == pick ? dst : src;
+    if (lane == 0) {
+        if (pick >= 0) slots[layer].key = id + 1;
+        slots[layer].fill = pick >= 0 && !hits ? id : -1;
+    }
+}
+
+// Both kernels run on the routing stream. The graph reads the current top-k
+// and pointer table on every replay, with no CPU round trip.
+__global__ void fill_decode_slab(const DecodeSlot* slot, const ExpertDesc* desc, const uint8_t* const* slabs, uint8_t* dst) {
+    const int e = slot->fill;
+    if (e < 0) return;
+    const auto* src = reinterpret_cast<const uint4*>(slabs[e]);
+    auto* out = reinterpret_cast<uint4*>(dst);
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < desc[e].body_bytes / sizeof(uint4); i += blockDim.x * gridDim.x)
+        out[i] = src[i];
+}
+#endif
+
 bool cu_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     err = std::string(what) + ": " + cudaGetErrorString(e);
@@ -325,6 +365,13 @@ struct Q4Engine::Impl : MultiRowGraphs<cudaGraphExec_t> {
     int pf_stage_nbuf = 0;
     size_t pf_stage_cap = 0;
     bool pf_stage_tried = false;
+#if !defined(STRATA_USE_HIP)
+    bool decode_cache_tried = false;
+    DecodeSlot* decode_slots = nullptr;
+    const uint8_t** decode_slabs = nullptr;
+    uint8_t* decode_data = nullptr;
+    size_t decode_stride = 0;
+#endif
     const uint8_t** d_pf_stage_slabs = nullptr;
     const uint8_t** h_pf_slabs_cur = nullptr;
     const uint8_t** h_pf_slabs_staged = nullptr;
@@ -779,6 +826,13 @@ void Q4Engine::destroy() {
     I.pf_stage_nbuf = 0;
     I.pf_stage_cap = 0;
     I.pf_stage_tried = false;
+#if !defined(STRATA_USE_HIP)
+    if (I.decode_slots) cudaFree(I.decode_slots);
+    I.decode_slots = nullptr;
+    I.decode_slabs = nullptr;
+    I.decode_data = nullptr;
+    I.decode_cache_tried = false;
+#endif
     I.pf_slabs_n = 0;
     I.slots.clear();
     I.nslots = 1;
@@ -988,6 +1042,34 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.lru.init(*m_, opt.device, 384ULL << 20, lerr);
     }
     if (I.lru.active() && N <= 4) I.lru.sync_residency(*m_, I.s);
+    // Allocate after expert placement, leaving room for the prefill buffers
+    // and the same 384 MiB graph/scratch headroom as the prefill stager.
+    const bool cache_decode = predict && N == 1 && !I.batch && !I.win_req && !I.spec_off_inited && !opt.capture &&
+                              !m_->stager && m_->tracker && m_->experts_host > 0 && m_->d_slab_ptrs && m_->d_sec4 && c.top_k == 8;
+    if (cache_decode && !I.decode_cache_tried) {
+        I.decode_cache_tried = true;
+        size_t stride = 0, freeb = 0, totalb = 0;
+        for (const auto& e : m_->experts) {
+            if (e.body_bytes % sizeof(uint4)) { stride = 0; break; }
+            stride = std::max(stride, static_cast<size_t>(e.body_bytes));
+        }
+        const size_t tags = sizeof(DecodeSlot) * c.n_layers;
+        const size_t table = sizeof(void*) * c.n_layers * c.n_exp;
+        const size_t offset = (tags + table + 255) & ~size_t(255);
+        const size_t bytes = offset + stride * c.n_layers;
+        const size_t reserve = (384ULL + (I.pf_stage_nbuf ? 0 : 32)) << 20;
+        if (stride && cudaMemGetInfo(&freeb, &totalb) == cudaSuccess && freeb > reserve + bytes) {
+            if (cudaMalloc(&I.decode_slots, bytes) == cudaSuccess) {
+                if (!cu_ok(cudaMemsetAsync(I.decode_slots, 0, tags, I.s), "decode cache init", err)) return false;
+                I.decode_slabs = reinterpret_cast<const uint8_t**>(I.decode_slots + c.n_layers);
+                I.decode_data = reinterpret_cast<uint8_t*>(I.decode_slots) + offset;
+                I.decode_stride = stride;
+                std::fprintf(stderr, "q4lite sm75: decode expert cache %.1f MiB\n", bytes / 1048576.0);
+            } else {
+                (void)cudaGetLastError();   // optional, keep direct mapped reads
+            }
+        }
+    }
     // Stage 8: Lazily allocate double-buffered ping-pong VRAM stager on dedicated copy stream for partial-VRAM prefill
     if (!I.pf_stage_tried && N >= 64 && !I.batch && !I.win_req && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && (predict || bw::host_stage_on(opt.device))) {
         I.pf_stage_tried = true;
@@ -1712,6 +1794,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 4);   // STRATA_HALO_Q4: verify windows take the grouped kernel from this many rows
                 if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
                 else if (r9700::enabled(opt.device) && I.win_mode && r9700::win_grp_min_n(opt.device) > 0) eff_grp_min = r9700::win_grp_min_n(opt.device);
+#if !defined(STRATA_USE_HIP)
+                if (cache_decode && I.decode_data && !eff_slabs) {
+                    uint8_t* dst = I.decode_data + il * I.decode_stride;
+                    select_decode_slab<<<1, 32, 0, st>>>(il, c.n_exp, I.ridx, m_->d_sec4, m_->expert_vram_bytes + m_->expert_host_bytes,
+                                                          m_->d_slab_ptrs, I.decode_slabs, I.decode_slots, dst);
+                    fill_decode_slab<<<64, 128, 0, st>>>(I.decode_slots + il, m_->d_experts, m_->d_slab_ptrs, dst);
+                    eff_slabs = I.decode_slabs;
+                }
+#endif
                 moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, xr_q8_ready);
             }
 #if !defined(STRATA_USE_HIP)
